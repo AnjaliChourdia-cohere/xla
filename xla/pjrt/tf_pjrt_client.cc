@@ -39,7 +39,11 @@ TfPjRtBuffer::TfPjRtBuffer(TfPjRtClient* client,
   client_->TrackBuffer(this);
 }
 
-TfPjRtBuffer::~TfPjRtBuffer() { client_->UntrackBuffer(this); }
+TfPjRtBuffer::~TfPjRtBuffer() { client_->UntrackAndDestroyBuffer(this); }
+
+void TfPjRtBuffer::DestroyWrappedBuffer() {
+  client_->UntrackAndDestroyBuffer(this);
+}
 
 PjRtClient* TfPjRtBuffer::client() const { return client_; }
 PjRtClient* TfPjRtExecutable::client() const { return client_; }
@@ -163,31 +167,87 @@ static int GetMutexId(
 }
 
 void TfPjRtClient::TrackBuffer(TfPjRtBuffer* buffer) {
+  if (buffer->wrapped_ == nullptr) {
+    return;
+  }
   int mutex_id = GetMutexId(buffer, mutex_id_from_device_id_);
+  DeviceBuffers& shard = alive_buffers_[mutex_id];
+  std::unique_ptr<PjRtBuffer> to_destroy;
   {
-    absl::MutexLock lock(alive_buffers_[mutex_id].mu);
-    alive_buffers_[mutex_id].alive_buffers.insert(buffer);
+    absl::MutexLock lock(shard.mu);
+    if (shard.destroyed) {
+      to_destroy = std::move(buffer->wrapped_);
+      if (to_destroy != nullptr) {
+        ++shard.active_destroys;
+      }
+    } else {
+      buffer->mutex_id_ = mutex_id;
+      shard.alive_buffers.insert(buffer);
+    }
+  }
+  if (to_destroy != nullptr) {
+    to_destroy.reset();
+    absl::MutexLock lock(shard.mu);
+    DCHECK_GT(shard.active_destroys, 0);
+    --shard.active_destroys;
   }
 }
 
 void TfPjRtClient::UntrackBuffer(const TfPjRtBuffer* buffer) {
-  if (buffer->wrapped() == nullptr) {
+  int mutex_id = buffer->mutex_id_;
+  if (mutex_id < 0) {
     return;
   }
-  int mutex_id = GetMutexId(buffer, mutex_id_from_device_id_);
+  absl::MutexLock lock(alive_buffers_[mutex_id].mu);
+  alive_buffers_[mutex_id].alive_buffers.erase(buffer);
+}
+
+void TfPjRtClient::UntrackAndDestroyBuffer(TfPjRtBuffer* buffer) {
+  int mutex_id = buffer->mutex_id_;
+  if (mutex_id < 0) {
+    buffer->wrapped_.reset(nullptr);
+    return;
+  }
+  DeviceBuffers& shard = alive_buffers_[mutex_id];
+  std::unique_ptr<PjRtBuffer> to_destroy;
   {
-    absl::MutexLock lock(alive_buffers_[mutex_id].mu);
-    alive_buffers_[mutex_id].alive_buffers.erase(buffer);
+    absl::MutexLock lock(shard.mu);
+    shard.alive_buffers.erase(buffer);
+    to_destroy = std::move(buffer->wrapped_);
+    if (to_destroy != nullptr) {
+      ++shard.active_destroys;
+    }
+  }
+  if (to_destroy != nullptr) {
+    to_destroy.reset();
+    absl::MutexLock lock(shard.mu);
+    DCHECK_GT(shard.active_destroys, 0);
+    --shard.active_destroys;
   }
 }
 
 void TfPjRtClient::DestroyWrappedBuffersAndClient() {
+  absl::MutexLock destroy_lock(destroy_mu_);
   int num_mutexes = alive_buffers_.size();
+  std::vector<std::unique_ptr<PjRtBuffer>> to_destroy;
   for (int i = 0; i < num_mutexes; ++i) {
     absl::MutexLock lock(alive_buffers_[i].mu);
+    alive_buffers_[i].destroyed = true;
     for (auto* buffer : alive_buffers_[i].alive_buffers) {
-      buffer->DestroyWrappedBuffer();
+      if (buffer->wrapped_ != nullptr) {
+        to_destroy.push_back(std::move(buffer->wrapped_));
+      }
     }
+    alive_buffers_[i].alive_buffers.clear();
+  }
+  // Destroy wrapped buffers outside shard locks so delete callbacks cannot
+  // deadlock if they destroy another TfPjRtBuffer on the same shard.
+  to_destroy.clear();
+  for (int i = 0; i < num_mutexes; ++i) {
+    absl::MutexLock lock(alive_buffers_[i].mu);
+    alive_buffers_[i].mu.Await(absl::Condition(
+        +[](int* active_destroys) { return *active_destroys == 0; },
+        &alive_buffers_[i].active_destroys));
   }
   wrapped_.reset(nullptr);
   LOG(INFO) << "TfPjRtClient::DestroyWrappedBuffersAndClient completed.";
